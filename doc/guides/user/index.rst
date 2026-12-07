@@ -7,6 +7,7 @@ pydicom User Guide
 .. toctree::
 
    base_element
+   stable_deferred_reading
    writing_files
    working_with_pixel_data
    working_with_overlays

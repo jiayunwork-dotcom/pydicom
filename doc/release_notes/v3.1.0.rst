@@ -1,0 +1,17 @@
+Version 3.1.0
+=============
+
+Features
+--------
+
+* Added the keyword-only ``stable_deferred`` argument to
+  :func:`~pydicom.filereader.dcmread`. When used together with a positive
+  integer ``defer_size``, deferred values can only be read from the exact
+  source file contents present when ``dcmread`` returned. A digest of every
+  deferred value is recorded instead of keeping the value in memory, and if the
+  source file is missing or its relevant contents have changed on first access,
+  the new :class:`~pydicom.errors.DeferredSourceError` is raised. The element
+  stays deferred so the access can be retried after restoring the file. Only
+  file paths with an uncompressed Implicit or Explicit VR Little Endian
+  transfer syntax are supported; see the :ref:`stable deferred reading user
+  guide <stable_deferred_reading>` for details.

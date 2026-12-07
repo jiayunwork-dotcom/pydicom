@@ -845,6 +845,9 @@ class RawDataElement(NamedTuple):
     is_little_endian: bool
     is_raw: bool = True
     is_buffered: bool = False
+    # The SHA-256 digest of the encoded value as it was when the element was
+    #   deferred, only set for datasets read with stable_deferred=True
+    value_digest: str | None = None
 
 
 def convert_raw_data_element(

@@ -24,3 +24,19 @@ class BytesLengthException(Exception):
     """Exception that is raised for an unexpected number of bytes."""
 
     pass
+
+
+class DeferredSourceError(Exception):
+    """Exception that is raised when the value of a deferred data element
+    cannot be retrieved from its original source.
+
+    Raised when a dataset was read with ``stable_deferred=True`` and, on the
+    first access of a deferred value, the source file is missing or no longer
+    contains the exact bytes the deferred element had at the time
+    :func:`~pydicom.filereader.dcmread` returned the dataset.
+
+    The data element is left in its deferred state, so the same access can be
+    retried once the source file has been restored to its original contents.
+    """
+
+    pass

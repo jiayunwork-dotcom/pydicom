@@ -3,6 +3,7 @@
 
 
 # Need zlib and io.BytesIO for deflate-compressed file
+import hashlib
 import os
 from struct import Struct, unpack
 from typing import BinaryIO, Any, cast
@@ -20,7 +21,7 @@ from pydicom.dataelem import (
     empty_value_for_VR,
 )
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
-from pydicom.errors import InvalidDicomError
+from pydicom.errors import DeferredSourceError, InvalidDicomError
 from pydicom.filebase import ReadableBuffer, DicomBytesIO
 from pydicom.fileutil import (
     read_undefined_length_value,
@@ -38,11 +39,46 @@ from pydicom.tag import (
     TagListType,
 )
 import pydicom.uid
+from pydicom.uid import (
+    ExplicitVRLittleEndian,
+    ImplicitVRLittleEndian,
+)
 from pydicom.util.hexutil import bytes2hex
 from pydicom.valuerep import EXPLICIT_VR_LENGTH_32, VR as VR_
 
 
 ENCODED_VR = {vr.encode(default_encoding) for vr in VR_}
+
+# Transfer syntaxes allowed together with stable deferred reading:
+#   uncompressed little endian only
+_STABLE_TRANSFER_SYNTAXES = {
+    ImplicitVRLittleEndian,
+    ExplicitVRLittleEndian,
+}
+
+# Chunk size used when digesting deferred values without keeping them in memory
+_DIGEST_CHUNK_SIZE = 1024 * 1024
+
+
+def _digest_file_range(fp: BinaryIO, start: int, length: int) -> str:
+    """Return the SHA-256 digest of `length` bytes of `fp` starting at
+    `start`, without retaining the digested bytes.
+
+    The file position after this call is `start + length`.
+    """
+    hasher = hashlib.sha256()
+    fp.seek(start)
+    remaining = length
+    while remaining:
+        chunk = fp.read(min(remaining, _DIGEST_CHUNK_SIZE))
+        if not chunk:
+            raise EOFError(
+                f"Unexpected end of file while reading {length} bytes at "
+                f"position {start}"
+            )
+        hasher.update(chunk)
+        remaining -= len(chunk)
+    return hasher.hexdigest()
 
 
 def data_element_generator(
@@ -53,6 +89,7 @@ def data_element_generator(
     defer_size: int | str | float | None = None,
     encoding: str | MutableSequence[str] = default_encoding,
     specific_tags: list[BaseTag | int] | None = None,
+    stable_deferred: bool = False,
 ) -> Iterator[RawDataElement | DataElement]:
     """Create a generator to efficiently return the raw data elements.
 
@@ -80,6 +117,12 @@ def data_element_generator(
         Encoding scheme
     specific_tags : list or None
         See :func:`dcmread` for parameter info.
+    stable_deferred : bool, optional
+        ``True`` if the deferred elements belong to a dataset returned by
+        :func:`dcmread` with ``stable_deferred=True``. In that case a digest of
+        every deferred value is recorded on the yielded
+        :class:`~pydicom.dataelem.RawDataElement` instead of reading the value
+        into memory.
 
     Yields
     -------
@@ -231,13 +274,22 @@ def data_element_generator(
                     logger_debug(
                         "Defer size exceeded. Skipping forward to next data element."
                     )
-                fp_seek(fp_tell() + length)
+                if stable_deferred:
+                    # Record a digest of the value instead of keeping the
+                    #   bytes; leave the file positioned after the value
+                    value_digest: str | None = _digest_file_range(
+                        fp, value_tell, length
+                    )
+                else:
+                    value_digest = None
+                    fp_seek(fp_tell() + length)
             else:
                 value = (
                     fp_read(length)
                     if length > 0
                     else cast(bytes | None, empty_value_for_VR(vr, raw=True))
                 )
+                value_digest = None
                 if debugging:
                     dotdot = "..." if length > 20 else "   "
                     displayed_value = value[:20] if value else b""
@@ -268,6 +320,7 @@ def data_element_generator(
                 value_tell,
                 is_implicit_VR,
                 is_little_endian,
+                value_digest=value_digest,
             )
 
         # Second case: undefined length - must seek to delimiter,
@@ -322,6 +375,20 @@ def data_element_generator(
                 if has_tag_set and tag not in tag_set:
                     continue
 
+                if value is None and stable_deferred:
+                    # The value was deferred: fp is positioned just after the
+                    #   sequence delimiter tag and its 4 zero bytes. Digest only
+                    #   the encoded value (exclude the 8-byte delimiter) and
+                    #   leave the file positioned where it was.
+                    end_after_delimiter = fp_tell()
+                    value_length = end_after_delimiter - value_tell - 8
+                    value_digest = _digest_file_range(
+                        fp, value_tell, value_length
+                    )
+                    fp_seek(end_after_delimiter)
+                else:
+                    value_digest = None
+
                 yield RawDataElement(
                     BaseTag(tag),
                     vr,
@@ -330,6 +397,7 @@ def data_element_generator(
                     value_tell,
                     is_implicit_VR,
                     is_little_endian,
+                    value_digest=value_digest,
                 )
 
 
@@ -414,6 +482,7 @@ def read_dataset(
     parent_encoding: str | MutableSequence[str] = default_encoding,
     specific_tags: list[BaseTag | int] | None = None,
     at_top_level: bool = True,
+    stable_deferred: bool = False,
 ) -> Dataset:
     """Return a :class:`~pydicom.dataset.Dataset` instance containing the next
     dataset in the file.
@@ -443,6 +512,8 @@ def read_dataset(
     at_top_level: bool
         If dataset is top level (not within a sequence).
         Used to turn off explicit VR heuristic within sequences
+    stable_deferred : bool, optional
+        See :func:`dcmread` for parameter info.
 
     Returns
     -------
@@ -470,6 +541,7 @@ def read_dataset(
         defer_size,
         parent_encoding,
         specific_tags,
+        stable_deferred=stable_deferred,
     )
     try:
         if bytelength is None:
@@ -802,6 +874,7 @@ def read_partial(
     defer_size: int | str | float | None = None,
     force: bool = False,
     specific_tags: list[BaseTag | int] | None = None,
+    stable_deferred: bool = False,
 ) -> FileDataset:
     """Parse a DICOM file until a condition is met.
 
@@ -816,6 +889,8 @@ def read_partial(
     force : bool
         See :func:`dcmread` for parameter info.
     specific_tags : list or None
+        See :func:`dcmread` for parameter info.
+    stable_deferred : bool, optional
         See :func:`dcmread` for parameter info.
 
     Notes
@@ -928,6 +1003,7 @@ def read_partial(
             stop_when=stop_when,
             defer_size=defer_size,
             specific_tags=specific_tags,
+            stable_deferred=stable_deferred,
         )
     except EOFError:
         if config.settings.reading_validation_mode == config.RAISE:
@@ -951,12 +1027,60 @@ def read_partial(
     return ds
 
 
+def _validate_stable_deferred(
+    fp_arg: Any,
+    path: Any,
+    defer_size: Any,
+    stop_before_pixels: bool,
+    force: bool,
+    specific_tags: TagListType | None,
+) -> str:
+    """Validate the arguments of :func:`dcmread` when ``stable_deferred=True``.
+
+    Returns the file path to read from. Raises :class:`ValueError` if any of
+    the pre-conditions is not met.
+    """
+    if not isinstance(path, str) or not path:
+        raise ValueError(
+            "dcmread with 'stable_deferred=True' requires a non-empty file "
+            f"path string or PathLike, but got {type(fp_arg).__name__}"
+        )
+
+    # bool is a subclass of int, so it has to be rejected explicitly
+    if isinstance(defer_size, bool) or not isinstance(defer_size, int) or defer_size <= 0:
+        raise ValueError(
+            "dcmread with 'stable_deferred=True' requires 'defer_size' to be "
+            f"a positive int with the size in bytes, but got {defer_size!r}"
+        )
+
+    if stop_before_pixels:
+        raise ValueError(
+            "dcmread with 'stable_deferred=True' does not support "
+            "'stop_before_pixels=True'"
+        )
+
+    if force:
+        raise ValueError(
+            "dcmread with 'stable_deferred=True' does not support 'force=True'"
+        )
+
+    if specific_tags is not None:
+        raise ValueError(
+            "dcmread with 'stable_deferred=True' does not support "
+            "'specific_tags'"
+        )
+
+    return path
+
+
 def dcmread(
     fp: PathType | BinaryIO | ReadableBuffer,
     defer_size: str | int | float | None = None,
     stop_before_pixels: bool = False,
     force: bool = False,
     specific_tags: TagListType | None = None,
+    *,
+    stable_deferred: bool = False,
 ) -> FileDataset:
     """Read and parse a DICOM dataset stored in the DICOM File Format.
 
@@ -983,6 +1107,12 @@ def dcmread(
 
     >>> with pydicom.dcmread("rtplan.dcm") as ds:
     ...     ds.PatientName
+
+    Read only the header and defer every value larger than 1024 bytes, with
+    the guarantee that the first later access of a deferred value returns the
+    contents the file had at the time of this call:
+
+    >>> ds = pydicom.dcmread("CT_small.dcm", defer_size=1024, stable_deferred=True)
 
     Parameters
     ----------
@@ -1011,6 +1141,20 @@ def dcmread(
         elements can be tags or keywords. Note that the element (0008,0005)
         *Specific Character Set* is always returned if present - this ensures
         correct decoding of returned text values.
+    stable_deferred : bool, keyword-only, optional
+        If ``True`` then deferred values can only ever be read from the exact
+        file contents present when :func:`dcmread` returns. On the first access
+        of a deferred value the source file is re-opened and the value is
+        checked against a digest recorded while reading; if the file is missing
+        or its relevant contents have changed,
+        :class:`~pydicom.errors.DeferredSourceError` is raised and the element
+        stays deferred so the access can be retried after restoring the file.
+        Only the digests of deferred values, never the values themselves, are
+        kept in memory. Requires `fp` to be a non-empty file path string or
+        PathLike, `defer_size` to be a positive :class:`int` in bytes, the
+        other read arguments to keep their defaults and the transfer syntax to
+        be uncompressed Implicit or Explicit VR Little Endian. Default
+        ``False``, which preserves the regular deferred read behaviour.
 
     Returns
     -------
@@ -1024,6 +1168,14 @@ def dcmread(
         If `force` is ``False`` and the file is not a valid DICOM file.
     TypeError
         If `fp` is ``None`` or of an unsupported type.
+    ValueError
+        If `stable_deferred` is not a :class:`bool`, or if it is ``True`` and
+        any of its pre-conditions (file path, positive integer `defer_size`,
+        defaulted read arguments, uncompressed little endian transfer syntax)
+        is not met.
+    DeferredSourceError
+        If `stable_deferred` is ``True`` and a deferred value cannot be
+        retrieved from an unchanged source file on first access.
 
     See Also
     --------
@@ -1032,24 +1184,58 @@ def dcmread(
     pydicom.filereader.read_partial
         Only read part of a DICOM file, stopping on given conditions.
     """
+    if not isinstance(stable_deferred, bool):
+        raise ValueError(
+            "'stable_deferred' must be a bool, but got "
+            f"{type(stable_deferred).__name__}"
+        )
+
     # Open file if not already a file object
     caller_owns_file = True
-    fp = path_from_pathlike(fp)
-    if isinstance(fp, str):
+    fp_path = path_from_pathlike(fp)
+
+    if stable_deferred:
+        # All pre-conditions are validated before anything is read so that a
+        #   failed call never leaves a partially parsed dataset behind
+        path = _validate_stable_deferred(
+            fp, fp_path, defer_size, stop_before_pixels, force, specific_tags
+        )
+        caller_owns_file = False
+        logger.debug(f"Reading file '{path}' with stable deferred reads")
+        fp = open(path, "rb")
+        try:
+            # Confirm an allowed, uncompressed little endian transfer syntax
+            #   before the dataset itself is parsed
+            read_preamble(fp, False)
+            file_meta = _read_file_meta_info(fp)
+            tsyntax = file_meta.get("TransferSyntaxUID", None)
+            if tsyntax not in _STABLE_TRANSFER_SYNTAXES:
+                raise ValueError(
+                    "'stable_deferred=True' only supports the uncompressed "
+                    "Implicit VR Little Endian and Explicit VR Little Endian "
+                    f"transfer syntaxes, but got transfer syntax {tsyntax!r}"
+                )
+            fp.seek(0)
+        except BaseException:
+            fp.close()
+            raise
+    elif isinstance(fp_path, str):
         # caller provided a file name; we own the file handle
         caller_owns_file = False
-        logger.debug(f"Reading file '{fp}'")
-        fp = open(fp, "rb")
+        logger.debug(f"Reading file '{fp_path}'")
+        fp = open(fp_path, "rb")
     elif (
-        fp is None
-        or not hasattr(fp, "read")
-        or not hasattr(fp, "seek")
-        or not hasattr(fp, "tell")
+        fp_path is None
+        or not hasattr(fp_path, "read")
+        or not hasattr(fp_path, "seek")
+        or not hasattr(fp_path, "tell")
     ):
         raise TypeError(
             "dcmread: Expected a file path, file-like or readable buffer, "
-            f"but got {type(fp).__name__}"
+            f"but got {type(fp_path).__name__}"
         )
+    else:
+        fp = fp_path
 
     if config.debugging:
         logger.debug("\n" + "-" * 80)
@@ -1057,7 +1243,7 @@ def dcmread(
         logger.debug(
             f"filename: {getattr(fp, 'name', '<none>')}, defer_size={defer_size}, "
             f"stop_before_pixels={stop_before_pixels}, force={force}, "
-            f"specific_tags={specific_tags}"
+            f"specific_tags={specific_tags}, stable_deferred={stable_deferred}"
         )
         if caller_owns_file:
             logger.debug("Caller passed file object")
@@ -1081,10 +1267,13 @@ def dcmread(
             defer_size=size_in_bytes(defer_size),
             force=force,
             specific_tags=specific_tags,
+            stable_deferred=stable_deferred,
         )
     finally:
         if not caller_owns_file:
             fp.close()
+
+    dataset._stable_deferred = stable_deferred
     # XXX need to store transfer syntax etc.
     return dataset
 
@@ -1190,6 +1379,103 @@ def read_deferred_data_element(
             f"Deferred read tag {elem.tag!r} does not match "
             f"original {raw_data_elem.tag!r}"
         )
+
+    # Everything is ok, now this object should act like usual DataElement
+    return elem
+
+
+def read_stable_deferred_data_element(
+    filename: str,
+    raw_data_elem: RawDataElement,
+) -> RawDataElement:
+    """Read a previously deferred value from the unchanged source file.
+
+    Used for datasets returned by :func:`dcmread` with
+    ``stable_deferred=True``. The file is re-opened, the element is parsed at
+    its original position and its encoded value is compared against the digest
+    recorded when the element was deferred. The element is only returned with
+    its value set if the source still contains the exact bytes that were
+    present when :func:`dcmread` returned.
+
+    .. note:
+
+        This is called internally by pydicom and will normally not be
+        needed in user code.
+
+    Parameters
+    ----------
+    filename : str
+        The path of the file the dataset was originally read from.
+    raw_data_elem : dataelem.RawDataElement
+        The deferred raw data element, with the digest of the original value
+        stored on its ``value_digest`` attribute.
+
+    Returns
+    -------
+    dataelem.RawDataElement
+        The data element with the value set from the unchanged source file.
+
+    Raises
+    ------
+    pydicom.errors.DeferredSourceError
+        If the file is missing or no longer contains the exact original
+        element value. The passed element is not modified, so the read can be
+        retried after restoring the file.
+    """
+    tag = raw_data_elem.tag
+    try:
+        if not os.path.exists(filename):
+            raise DeferredSourceError(
+                f"Deferred read -- original file {filename} is missing, so "
+                f"the value of {tag} cannot be retrieved"
+            )
+
+        with open(filename, "rb") as fp:
+            offset = data_element_offset_to_value(
+                raw_data_elem.is_implicit_VR, raw_data_elem.VR
+            )
+            # Seek back to the start of the deferred element
+            fp.seek(raw_data_elem.value_tell - offset)
+            elem_gen = data_element_generator(
+                fp,
+                raw_data_elem.is_implicit_VR,
+                raw_data_elem.is_little_endian,
+                defer_size=None,
+            )
+            # The first element out of the iterator should be the same element
+            #   that was deferred originally
+            elem = cast(RawDataElement, next(elem_gen))
+
+            value = elem.value
+            if value is None:
+                # Defensive: with defer_size=None the value must be read
+                raise DeferredSourceError(
+                    f"Deferred read -- the value of {tag} could not be read "
+                    f"from {filename}"
+                )
+
+            digest = hashlib.sha256(value).hexdigest()
+
+        if elem.tag != tag or elem.VR != raw_data_elem.VR:
+            raise DeferredSourceError(
+                f"Deferred read -- the element at the original position of "
+                f"{tag} in {filename} no longer matches the deferred element"
+            )
+
+        if digest != raw_data_elem.value_digest:
+            raise DeferredSourceError(
+                f"Deferred read -- the contents of {tag} in {filename} differ "
+                "from the value present when the dataset was read"
+            )
+    except DeferredSourceError:
+        raise
+    except Exception as exc:
+        # Any other failure (truncated file, parse errors, ...) means the
+        #   original value can no longer be taken from the source
+        raise DeferredSourceError(
+            f"Deferred read -- unable to retrieve the original value of "
+            f"{tag} from {filename}: {exc}"
+        ) from exc
 
     # Everything is ok, now this object should act like usual DataElement
     return elem

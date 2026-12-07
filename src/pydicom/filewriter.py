@@ -1338,6 +1338,16 @@ def dcmwrite(
                 f"FileMetaDataset instance in the '{cls_name}.file_meta' attribute"
             )
 
+    # Resolve any stable deferred values before opening the destination, so a
+    #   failed deferred read (DeferredSourceError) cannot leave a partially
+    #   written file or alter an existing destination or buffer.
+    if getattr(dataset, "_stable_deferred", False):
+        for t in list(dataset._dict):
+            if isinstance(dataset._dict[t], RawDataElement):
+                # __getitem__ performs the stable deferred read and converts
+                #   the raw element in place
+                dataset[t]
+
     if force_encoding and enforce_file_format:
         raise ValueError("'force_encoding' cannot be used with 'enforce_file_format'")
 

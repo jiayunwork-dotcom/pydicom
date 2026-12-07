@@ -418,6 +418,10 @@ class Dataset:
         # known private creator blocks
         self._private_blocks: dict[tuple[int, str], PrivateBlock] = {}
 
+        # True if the dataset was returned by dcmread with
+        #   stable_deferred=True, see Dataset.__getitem__()
+        self._stable_deferred: bool = False
+
         self._pixel_array: numpy.ndarray | None = None
         self._pixel_array_opts: dict[str, Any] = {"use_pdh": False}
         self._pixel_id: dict[str, int] = {}
@@ -1053,19 +1057,30 @@ class Dataset:
         if isinstance(elem, RawDataElement):
             # If a deferred read, then go get the value now
             if elem.value is None and elem.length != 0:
-                from pydicom.filereader import read_deferred_data_element
+                if getattr(self, "_stable_deferred", False):
+                    from pydicom.filereader import (
+                        read_stable_deferred_data_element,
+                    )
 
-                src = self.filename or self.buffer
-                if (
-                    self.filename
-                    and self.buffer
-                    and not getattr(self.buffer, "closed", False)
-                ):
-                    src = self.buffer
+                    # Stable deferred datasets can only be read from a file
+                    #   path, so the filename is always set
+                    elem = read_stable_deferred_data_element(
+                        cast(str, self.filename), elem
+                    )
+                else:
+                    from pydicom.filereader import read_deferred_data_element
 
-                elem = read_deferred_data_element(
-                    self.fileobj_type, src, self.timestamp, elem
-                )
+                    src = self.filename or self.buffer
+                    if (
+                        self.filename
+                        and self.buffer
+                        and not getattr(self.buffer, "closed", False)
+                    ):
+                        src = self.buffer
+
+                    elem = read_deferred_data_element(
+                        self.fileobj_type, src, self.timestamp, elem
+                    )
 
             if tag != BaseTag(0x00080005):
                 character_set = self.original_character_set or self._character_set
