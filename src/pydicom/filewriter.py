@@ -1411,6 +1411,16 @@ def dcmwrite(
         if "PixelData" in dataset:
             dataset["PixelData"].is_undefined_length = tsyntax.is_compressed
 
+    # Take a consistent snapshot of the top-level private elements before any
+    #   byte is written. A Dataset.update(..., preserve_private=True) running
+    #   concurrently can then complete without leaving the written file with
+    #   creators and data elements from different points in time; the file
+    #   being written keeps the version selected here.
+    if isinstance(dataset, Dataset) and hasattr(
+        dataset, "_private_merge_lock"
+    ):
+        dataset = dataset._private_write_snapshot()
+
     caller_owns_file = True
     # Open file if not already a file object
     filename = path_from_pathlike(filename)

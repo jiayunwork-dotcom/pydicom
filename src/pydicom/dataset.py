@@ -20,6 +20,7 @@ import json
 import os
 import os.path
 import re
+import threading
 from bisect import bisect_left
 from collections.abc import (
     ValuesView,
@@ -418,6 +419,10 @@ class Dataset:
         # known private creator blocks
         self._private_blocks: dict[tuple[int, str], PrivateBlock] = {}
 
+        # Serializes private-preserving updates (Dataset.update with
+        #   preserve_private=True) against dcmwrite() snapshots
+        self._private_merge_lock = threading.RLock()
+
         # True if the dataset was returned by dcmread with
         #   stable_deferred=True, see Dataset.__getitem__()
         self._stable_deferred: bool = False
@@ -448,6 +453,32 @@ class Dataset:
         """Method invoked on exit from a with statement."""
         # Returning anything other than True will re-raise any exceptions
         return None
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Dataset":
+        """Return a deep copy with its own merge lock."""
+        cls = self.__class__
+        result = cls.__new__(cls)
+        memo[id(self)] = result
+        for k, v in self.__dict__.items():
+            if k == "_private_merge_lock":
+                # An RLock cannot be deep-copied
+                result._private_merge_lock = threading.RLock()
+            else:
+                setattr(result, k, copy.deepcopy(v, memo))
+
+        return result
+
+    def __getstate__(self) -> dict[str, Any]:
+        # An RLock cannot be pickled, exclude it and recreate on unpickling
+        return {
+            k: v
+            for k, v in self.__dict__.items()
+            if k != "_private_merge_lock"
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._private_merge_lock = threading.RLock()
 
     def add(self, data_element: DataElement) -> None:
         """Add an element to the :class:`Dataset`.
@@ -2999,7 +3030,9 @@ class Dataset:
         """
         return dir(self)
 
-    def update(self, d: _DatasetType) -> None:
+    def update(
+        self, d: _DatasetType, *, preserve_private: bool = False
+    ) -> None:
         """Extend :meth:`dict.update` to handle DICOM tags and keywords.
 
         Parameters
@@ -3007,12 +3040,320 @@ class Dataset:
         d : dict or Dataset
             The :class:`dict` or :class:`Dataset` to use when updating the
             current object.
+        preserve_private : bool, optional
+            If ``True``, merge the top-level private data elements of `d`
+            into the current dataset without overwriting private elements of
+            other vendors, as described below. If ``False`` (the default) the
+            regular :meth:`dict.update` behavior is used.
+
+        .. versionadded:: 3.1
+
+            Added the `preserve_private` keyword argument.
+
+        Notes
+        -----
+        **Private-preserving merge** (``preserve_private=True``)
+
+        Both `d` and the current dataset must be :class:`FileDataset`
+        instances with an explicit VR little endian *Transfer Syntax UID* in
+        their :attr:`~FileDataset.file_meta`. Only top-level elements of odd
+        (private) groups are considered:
+
+        * private creator elements (element number ``0x0010`` to ``0x00FF``)
+          must have a VR of ``LO`` and a non-empty :class:`str` value, with
+          no duplicate creator names within a group
+        * private data elements (element number ``>= 0x1000``) must have a
+          VR of ``LO`` or ``SH`` with a :class:`str` value, or a VR of ``OB``
+          with a :class:`bytes` value, and their high element byte must
+          reference a private creator element of the same group
+
+        Public elements, elements within sequences and any other private
+        elements are not merged; their presence with an unsupported VR or
+        value raises :class:`ValueError`.
+
+        A private creator already present in the target keeps its existing
+        block; a creator only found in the source is added to the first free
+        block. Within each block, elements are merged by their block offset
+        (the low byte of the element number): elements present in the source
+        replace the target element at the same offset, elements missing in
+        the source leave the target element untouched. Merged values are
+        copied, so later changes to `d` do not affect the current dataset.
+
+        The merge is atomic: if any requirement is not met then
+        :class:`ValueError` is raised and the current dataset is left
+        unchanged. Concurrent private-preserving merges and
+        :func:`~pydicom.filewriter.dcmwrite` calls on the same dataset are
+        serialized.
+
+        Raises
+        ------
+        ValueError
+            If `preserve_private` is not a :class:`bool`, or if either
+            dataset does not meet the requirements of a private-preserving
+            merge (for example if no free private block is available).
         """
-        for key, value in list(d.items()):
-            if isinstance(key, str):
-                setattr(self, key, value)
-            else:
-                self[Tag(cast(int, key))] = value
+        if not isinstance(preserve_private, bool):
+            raise ValueError("'preserve_private' must be a boolean value")
+
+        if not preserve_private:
+            for key, value in list(d.items()):
+                if isinstance(key, str):
+                    setattr(self, key, value)
+                else:
+                    self[Tag(cast(int, key))] = value
+            return None
+
+        with self._private_merge_lock:
+            merge_plan = self._plan_private_merge(d)
+            self._apply_private_merge(merge_plan)
+
+        return None
+
+    def _check_private_merge_partner(
+        self, d: Any, name: str
+    ) -> "FileDataset":
+        """Validate that `d` may participate in a private-preserving merge."""
+        if not isinstance(d, FileDataset):
+            raise ValueError(
+                f"The {name} dataset must be a FileDataset instance when "
+                "'preserve_private' is True"
+            )
+
+        file_meta = getattr(d, "file_meta", None)
+        tsyntax = file_meta.get("TransferSyntaxUID", None) if file_meta else None
+        if not isinstance(tsyntax, UID) or not tsyntax.is_transfer_syntax:
+            raise ValueError(
+                f"The {name} dataset must have a Transfer Syntax UID in its "
+                "file meta when 'preserve_private' is True"
+            )
+
+        if tsyntax.is_implicit_VR or not tsyntax.is_little_endian:
+            raise ValueError(
+                "The transfer syntax of the "
+                f"{name} dataset must be explicit VR little endian when "
+                "'preserve_private' is True"
+            )
+
+        return d
+
+    def _plan_private_merge(
+        self, src: "FileDataset"
+    ) -> dict[BaseTag, DataElement]:
+        """Build the tag -> copied element mapping to apply to ``self``.
+
+        The plan is built without modifying the dataset so that a validation
+        failure leaves it untouched.
+        """
+        self._check_private_merge_partner(self, "target")
+        self._check_private_merge_partner(src, "source")
+        if src is self:
+            raise ValueError(
+                "The source and target datasets must be different FileDataset "
+                "instances when 'preserve_private' is True"
+            )
+
+        # Work on converted DataElements so raw (undecoded) elements read
+        #   from file can be validated and copied like any other element
+        def converted_items(
+            ds: "FileDataset",
+        ) -> dict[BaseTag, DataElement]:
+            items: dict[BaseTag, DataElement] = {}
+            for tag, elem in ds._dict.items():
+                if isinstance(elem, RawDataElement):
+                    elem = convert_raw_data_element(
+                        elem, encoding=ds._character_set, ds=ds
+                    )
+                items[tag] = elem
+            return items
+
+        target_items = converted_items(self)
+        source_items = converted_items(src)
+
+        # Validate the private creators of both datasets and remember the
+        #   block (creator element number) reserved by each creator name
+        def scan_creators(
+            items: dict[BaseTag, DataElement], role: str
+        ) -> dict[int, dict[str, int]]:
+            scanned: dict[int, dict[str, int]] = {}
+            for tag, elem in items.items():
+                if tag.group % 2 == 0 or not (0x10 <= tag.element < 0x100):
+                    continue
+                self._validate_private_creator(tag, elem)
+                name = cast(str, elem.value)
+                group_creators = scanned.setdefault(tag.group, {})
+                if name in group_creators:
+                    raise ValueError(
+                        f"Duplicate private creator '{name}' in group "
+                        f"0x{tag.group:04X} of the {role} dataset"
+                    )
+                group_creators[name] = tag.element
+            return scanned
+
+        target_creators = scan_creators(target_items, "target")
+        source_creators = scan_creators(source_items, "source")
+
+        # Validate the private data elements of both datasets; elements in
+        #   the reserved 0x0100-0x0FFF range are not data elements and are
+        #   left untouched
+        def validate_data(
+            items: dict[BaseTag, DataElement], role: str
+        ) -> None:
+            for tag, elem in items.items():
+                if tag.group % 2 == 0 or tag.element < 0x1000:
+                    continue
+                creator_tag = Tag(tag.group, tag.element >> 8)
+                if creator_tag not in items:
+                    raise ValueError(
+                        f"Private data element {tag} has no private creator "
+                        f"element at {creator_tag} in the {role} dataset"
+                    )
+                self._validate_private_data(tag, elem)
+
+        validate_data(target_items, "target")
+
+        # Validate the source private data and group it by group, block and
+        #   block offset (the low byte of the element number). Only private
+        #   creators (handled above) and private data elements take part in
+        #   the merge; anything else in a private group (such as a group
+        #   length element or the reserved 0x0100-0x0FFF range) is ignored.
+        # group -> source creator element -> {offset: source element}
+        src_fields: dict[int, dict[int, dict[int, DataElement]]] = {}
+        for tag, elem in source_items.items():
+            if tag.group % 2 == 0 or tag.element < 0x1000:
+                continue
+
+            block_element = tag.element >> 8
+            src_creator_tag = Tag(tag.group, block_element)
+            if src_creator_tag not in source_items:
+                raise ValueError(
+                    f"Private data element {tag} has no private creator "
+                    f"element at {src_creator_tag} in the source dataset"
+                )
+            self._validate_private_data(tag, elem)
+
+            group_fields = src_fields.setdefault(tag.group, {})
+            group_fields.setdefault(block_element, {})[
+                tag.element & 0xFF
+            ] = elem
+
+        plan: dict[BaseTag, DataElement] = {}
+
+        def free_block_element(group: int, name: str) -> int:
+            """Return the first unused creator element for `group`."""
+            free_element = next(
+                (
+                    el
+                    for el in range(0x10, 0x100)
+                    if Tag(group, el) not in self._dict
+                    and Tag(group, el) not in plan
+                ),
+                None,
+            )
+            if free_element is None:
+                raise ValueError(
+                    f"No free private block available for creator '{name}' "
+                    f"in group 0x{group:04X} of the target dataset"
+                )
+            return free_element
+
+        # Merge the creators, including source-only creators without data
+        for group, group_creators in source_creators.items():
+            target_group_creators = target_creators.setdefault(group, {})
+            for name, src_creator_element in group_creators.items():
+                if name in target_group_creators:
+                    continue
+                free_element = free_block_element(group, name)
+                target_group_creators[name] = free_element
+                creator_copy = copy.deepcopy(
+                    source_items[Tag(group, src_creator_element)]
+                )
+                creator_copy.tag = Tag(group, free_element)
+                plan[creator_copy.tag] = creator_copy
+
+        # Merge the data elements block by block, remapping source blocks to
+        #   the block reserved by the same creator name in the target
+        for group, group_fields in src_fields.items():
+            for src_block_element, offsets in group_fields.items():
+                creator_tag = Tag(group, src_block_element)
+                creator_name = cast(str, source_items[creator_tag].value)
+                dst_block_element = target_creators[group][creator_name]
+                for offset, elem in offsets.items():
+                    dst_tag = Tag(group, (dst_block_element << 8) + offset)
+                    elem_copy = copy.deepcopy(elem)
+                    elem_copy.tag = dst_tag
+                    elem_copy.private_creator = creator_name
+                    plan[dst_tag] = elem_copy
+
+        return plan
+
+    @staticmethod
+    def _validate_private_creator(
+        tag: BaseTag, elem: DataElement | RawDataElement
+    ) -> None:
+        """Validate a top-level private creator element."""
+        if elem.VR != VR_.LO:
+            raise ValueError(
+                f"Private creator element {tag} must have a VR of 'LO', "
+                f"got '{elem.VR}'"
+            )
+        if not isinstance(elem.value, str) or not elem.value.strip():
+            raise ValueError(
+                f"Private creator element {tag} must have a non-empty "
+                "string value"
+            )
+
+    @staticmethod
+    def _validate_private_data(
+        tag: BaseTag, elem: DataElement | RawDataElement
+    ) -> None:
+        """Validate a top-level private data element."""
+        if elem.VR in (VR_.LO, VR_.SH):
+            if not isinstance(elem.value, str):
+                raise ValueError(
+                    f"Private data element {tag} with VR '{elem.VR}' must "
+                    "have a string value"
+                )
+        elif elem.VR == VR_.OB:
+            if not isinstance(elem.value, bytes):
+                raise ValueError(
+                    f"Private data element {tag} with VR 'OB' must have a "
+                    "bytes value"
+                )
+        else:
+            raise ValueError(
+                f"Private data element {tag} has an unsupported VR "
+                f"'{elem.VR}'; only 'LO', 'SH' and 'OB' are merged when "
+                "'preserve_private' is True"
+            )
+
+    def _apply_private_merge(
+        self, plan: dict[BaseTag, _DatasetValue]
+    ) -> None:
+        """Apply a validated merge plan to the dataset."""
+        for tag, elem in plan.items():
+            self[tag] = elem
+        # Private creator elements were added/relocated, so any cached blocks
+        #   are stale and must be rebuilt lazily on next access
+        self._private_blocks = {}
+
+    def _private_write_snapshot(self) -> "Dataset":
+        """Return a shallow copy with a snapshot of the top-level private
+        elements.
+
+        Used by :func:`~pydicom.filewriter.dcmwrite` so that a private merge
+        running concurrently with a write cannot leave the written file with
+        creators and data elements from different points in time.
+        """
+        with self._private_merge_lock:
+            snapshot = copy.copy(self)
+            snapshot._dict = dict(self._dict)
+            for tag, elem in list(snapshot._dict.items()):
+                if tag.is_private:
+                    snapshot._dict[tag] = copy.deepcopy(elem)
+            # The snapshot must serialize against merges of the live dataset,
+            #   not introduce a lock of its own
+            snapshot._private_merge_lock = self._private_merge_lock
+            return snapshot
 
     def iterall(self) -> Iterator[DataElement]:
         """Iterate through the :class:`Dataset`, yielding all the elements.
@@ -3448,6 +3789,9 @@ class FileDataset(Dataset):
                         "copied object"
                     )
                     setattr(result, k, copy.deepcopy(None, memo))
+            elif k == "_private_merge_lock":
+                # Locks cannot be deep-copied; the copy gets its own lock
+                result._private_merge_lock = threading.RLock()
             else:
                 setattr(result, k, copy.deepcopy(v, memo))
 

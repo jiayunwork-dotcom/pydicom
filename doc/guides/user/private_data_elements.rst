@@ -120,6 +120,54 @@ Since v3.0, there's also a convenience method to add a private tag without creat
 
 Note that for known private tags you don't need to provide the VR in this function.
 
+Merging Private Data Elements from Two Datasets
+-----------------------------------------------
+
+When the same private group number is used by two different vendors, a plain
+:meth:`~pydicom.dataset.Dataset.update` would overwrite the target's private
+elements with the source's, because the tags collide. Use the
+``preserve_private`` keyword argument instead to merge the private blocks
+without losing either vendor's data::
+
+    >>> dst.update(src, preserve_private=True)
+
+With ``preserve_private=True`` only top-level private elements participate in
+the merge; public elements and elements inside sequences are left untouched.
+Both datasets must be :class:`~pydicom.dataset.FileDataset` instances using an
+explicit VR little endian transfer syntax, and every private creator must be a
+non-empty ``LO`` string with no duplicate creator names within a group.
+Private data elements must use ``LO`` or ``SH`` with a string value, or ``OB``
+with a bytes value.
+
+Private creators that already exist in the target keep their existing block;
+creators only found in the source are placed in the first free block. Within
+each block, elements are merged by their block offset (the low byte of the
+element number): an element present in the source replaces the target element
+at the same offset, while offsets missing in the source keep their target
+value. Merged values are copied, so modifying the source afterwards does not
+affect the target::
+
+    >>> dst = FileDataset("dst", dataset=Dataset(), file_meta=file_meta)
+    >>> dst.add_new(0x00110010, "LO", "ACME 1")
+    >>> dst.add_new(0x00111001, "SH", "target value")
+    >>> src = FileDataset("src", dataset=Dataset(), file_meta=file_meta)
+    >>> src.add_new(0x00110010, "LO", "ACME 1")
+    >>> src.add_new(0x00111002, "SH", "source value")
+    >>> dst.update(src, preserve_private=True)
+    >>> dst.private_block(0x0011, "ACME 1")[0x01].value
+    'target value'
+    >>> dst.private_block(0x0011, "ACME 1")[0x02].value
+    'source value'
+
+If any requirement is not met, :class:`ValueError` is raised and the target
+dataset is left unchanged. Omitting the argument or passing
+``preserve_private=False`` keeps the regular :meth:`~dict.update` behavior.
+
+A merge running concurrently with :func:`~pydicom.filewriter.dcmwrite` on the
+same target dataset is serialized against the write: the file being written
+always contains the private creators and data elements of a single point in
+time, even if the next write to the file object blocks while a merge completes.
+
 Removing All Private Data Elements
 -----------------------------------------------
 

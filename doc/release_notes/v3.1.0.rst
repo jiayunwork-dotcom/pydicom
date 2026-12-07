@@ -15,3 +15,13 @@ Features
   file paths with an uncompressed Implicit or Explicit VR Little Endian
   transfer syntax are supported; see the :ref:`stable deferred reading user
   guide <stable_deferred_reading>` for details.
+* Added the keyword-only ``preserve_private`` argument to
+  :meth:`Dataset.update`. When ``True``, the top-level private creator and
+  data elements of two :class:`~pydicom.dataset.FileDataset` instances using
+  explicit VR little endian transfer syntaxes are merged per private block
+  instead of overwriting same-numbered blocks of other vendors. Private
+  creators already present keep their block, new creators take the first free
+  block and data elements are merged by their block offset. The merge is
+  atomic and serialized against :func:`~pydicom.filewriter.dcmwrite` on the
+  same dataset, so a file being written always contains a consistent set of
+  private elements.

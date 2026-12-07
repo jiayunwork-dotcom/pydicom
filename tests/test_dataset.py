@@ -8,6 +8,7 @@ from pathlib import Path
 import pickle
 from platform import python_implementation
 import sys
+import threading
 import weakref
 import tempfile
 
@@ -1738,6 +1739,419 @@ class TestDataset:
         ds._dict[0x00100010] = raw
         ds.update_raw_element(0x00100010, value=b"Bar")
         assert ds.PatientName == "Bar"
+
+
+def _private_file_dataset(elements=(), transfer_syntax=ExplicitVRLittleEndian):
+    """Return an explicit VR little endian FileDataset with `elements`."""
+    file_meta = FileMetaDataset()
+    file_meta.TransferSyntaxUID = transfer_syntax
+    ds = FileDataset("mem", {}, preamble=b"\0" * 128, file_meta=file_meta)
+    for tag, vr, value in elements:
+        ds.add_new(tag, vr, value)
+    return ds
+
+
+class TestPrivatePreservingUpdate:
+    """Tests for Dataset.update(..., preserve_private=True)."""
+
+    def test_default_and_false_keep_legacy_behavior(self):
+        dst = _private_file_dataset(
+            [(0x00110010, "LO", "X"), (0x00111001, "SH", "old")]
+        )
+        src = _private_file_dataset(
+            [(0x00110010, "LO", "Y"), (0x00111001, "SH", "new")]
+        )
+        dst.update(src)
+        assert dst[0x00110010].value == "Y"
+        assert dst[0x00111001].value == "new"
+
+        dst2 = _private_file_dataset([(0x00110010, "LO", "X")])
+        dst2.update(src, preserve_private=False)
+        assert dst2[0x00110010].value == "Y"
+
+    def test_returns_none(self):
+        dst = _private_file_dataset([(0x00110010, "LO", "A")])
+        src = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111001, "SH", "v")]
+        )
+        assert dst.update(src, preserve_private=True) is None
+
+    def test_merges_by_block_offset(self):
+        dst = _private_file_dataset(
+            [
+                (0x00110010, "LO", "ACME 1"),
+                (0x00111001, "SH", "dst-1"),
+                (0x00111002, "LO", "dst-2"),
+                (0x00110020, "LO", "VENDOR B"),
+                (0x00112005, "OB", b"dst-b"),
+            ]
+        )
+        src = _private_file_dataset(
+            [
+                (0x00110010, "LO", "ACME 1"),
+                (0x00111002, "LO", "src-2"),
+                (0x00111003, "SH", "src-3"),
+                (0x00110011, "LO", "VENDOR C"),
+                (0x00111104, "OB", b"src-c"),
+            ]
+        )
+        dst.update(src, preserve_private=True)
+
+        # target-only offsets survive, shared offsets take the source value
+        assert dst[0x00111001].value == "dst-1"
+        assert dst[0x00111002].value == "src-2"
+        assert dst[0x00111003].value == "src-3"
+        assert dst[0x00112005].value == b"dst-b"
+        # the new creator gets the first free block, its data is remapped
+        assert dst[0x00110011].value == "VENDOR C"
+        assert dst[0x00111104].value == b"src-c"
+        block = dst.private_block(0x0011, "VENDOR C")
+        assert block[0x04].value == b"src-c"
+        assert dst[0x00111104].private_creator == "VENDOR C"
+
+    def test_shared_creator_keeps_target_block(self):
+        # same creator name, but reserved at different block numbers
+        dst = _private_file_dataset(
+            [
+                (0x00110010, "LO", "OTHER"),
+                (0x00111001, "SH", "other"),
+                (0x00110020, "LO", "SHARED"),
+                (0x00112005, "SH", "dst-5"),
+            ]
+        )
+        src = _private_file_dataset(
+            [
+                (0x00110010, "LO", "SHARED"),
+                (0x00111005, "SH", "src-5"),
+                (0x00111006, "SH", "src-6"),
+            ]
+        )
+        dst.update(src, preserve_private=True)
+        assert dst[0x00112005].value == "src-5"
+        assert dst[0x00112006].value == "src-6"
+        assert dst[0x00111001].value == "other"
+        assert dst.private_creators(0x0011) == ["OTHER", "SHARED"]
+
+    def test_multiple_new_creators_get_distinct_blocks(self):
+        dst = _private_file_dataset([(0x00110010, "LO", "DST")])
+        src = _private_file_dataset(
+            [
+                (0x00110010, "LO", "NEW-A"),
+                (0x00111001, "SH", "a"),
+                (0x00110011, "LO", "NEW-B"),
+                (0x00111101, "OB", b"b"),
+            ]
+        )
+        dst.update(src, preserve_private=True)
+        assert dst[0x00110011].value == "NEW-A"
+        assert dst[0x00110012].value == "NEW-B"
+        assert dst[0x00111101].value == "a"
+        assert dst[0x00111201].value == b"b"
+
+    def test_public_and_nested_elements_are_not_merged(self):
+        item = Dataset()
+        item.add_new(0x00110010, "LO", "SEQ CREATOR")
+        item.add_new(0x00111001, "SH", "nested")
+        src = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111001, "SH", "top")]
+        )
+        src.add_new(0x00081115, "SQ", [item])
+        src.PatientName = "SOURCE"
+        dst = _private_file_dataset([(0x00110010, "LO", "A")])
+        dst.update(src, preserve_private=True)
+        assert dst[0x00111001].value == "top"
+        assert 0x00081115 not in dst
+        assert "PatientName" not in dst
+
+    def test_merge_is_decoupled_from_source(self):
+        dst = _private_file_dataset([(0x00110010, "LO", "A")])
+        src = _private_file_dataset(
+            [
+                (0x00110010, "LO", "A"),
+                (0x00111002, "LO", "text"),
+                (0x00110011, "LO", "B"),
+                (0x00111101, "OB", b"bytes"),
+            ]
+        )
+        dst.update(src, preserve_private=True)
+        src[0x00111002].value = "mutated"
+        src[0x00111101].value = b"mut"
+        assert dst[0x00111002].value == "text"
+        assert dst[0x00111101].value == b"bytes"
+
+    def test_roundtrip_through_dcmwrite(self):
+        dst = _private_file_dataset(
+            [(0x00110010, "LO", "ACME 1"), (0x00111001, "SH", "kept")]
+        )
+        src = _private_file_dataset(
+            [
+                (0x00110010, "LO", "ACME 1"),
+                (0x00111002, "SH", "added"),
+                (0x00110011, "LO", "VENDOR C"),
+                (0x00111104, "OB", b"blob"),
+            ]
+        )
+        dst.update(src, preserve_private=True)
+        buffer = io.BytesIO()
+        pydicom.dcmwrite(buffer, dst)
+        buffer.seek(0)
+        reread = dcmread(buffer)
+        assert reread[0x00111001].value == "kept"
+        assert reread[0x00111002].value == "added"
+        assert reread[0x00110011].value == "VENDOR C"
+        assert (
+            reread.private_block(0x0011, "VENDOR C")[0x04].value == b"blob"
+        )
+
+    def test_rejects_non_bool_flag(self):
+        dst = _private_file_dataset()
+        src = _private_file_dataset()
+        for value in (0, 1, "yes", None):
+            with pytest.raises(ValueError, match="boolean"):
+                dst.update(src, preserve_private=value)
+
+    def test_rejects_non_filedataset(self):
+        src = _private_file_dataset([(0x00110010, "LO", "A")])
+        with pytest.raises(ValueError, match="FileDataset"):
+            Dataset().update(src, preserve_private=True)
+        dst = _private_file_dataset()
+        with pytest.raises(ValueError, match="FileDataset"):
+            dst.update(Dataset(), preserve_private=True)
+
+    def test_rejects_same_instance(self):
+        dst = _private_file_dataset([(0x00110010, "LO", "A")])
+        with pytest.raises(ValueError, match="different FileDataset"):
+            dst.update(dst, preserve_private=True)
+
+    def test_rejects_wrong_transfer_syntax(self):
+        good = _private_file_dataset([(0x00110010, "LO", "A")])
+        implicit = _private_file_dataset(
+            [(0x00110010, "LO", "A")],
+            transfer_syntax=ImplicitVRLittleEndian,
+        )
+        with pytest.raises(ValueError, match="explicit VR little endian"):
+            good.update(implicit, preserve_private=True)
+        with pytest.raises(ValueError, match="explicit VR little endian"):
+            implicit.update(good, preserve_private=True)
+
+        file_meta = FileMetaDataset()
+        no_tsyntax = FileDataset(
+            "mem", {}, preamble=b"\0" * 128, file_meta=file_meta
+        )
+        with pytest.raises(ValueError, match="Transfer Syntax UID"):
+            good.update(no_tsyntax, preserve_private=True)
+
+    def test_rejects_invalid_creators(self):
+        def expect_error(dst_elements, src_elements):
+            dst = _private_file_dataset(dst_elements)
+            src = _private_file_dataset(src_elements)
+            snapshot = copy.deepcopy(dst)
+            with pytest.raises(ValueError):
+                dst.update(src, preserve_private=True)
+            assert set(dst._dict) == set(snapshot._dict)
+
+        expect_error(
+            [(0x00110010, "SH", "A")],
+            [(0x00110010, "LO", "A")],
+        )  # target creator wrong VR
+        expect_error(
+            [(0x00110010, "LO", "A")],
+            [(0x00110010, "LO", "")],
+        )  # empty source creator
+        expect_error(
+            [(0x00110010, "LO", "A")],
+            [(0x00110010, "LO", "DUP"), (0x00110011, "LO", "DUP")],
+        )  # duplicate creator names in a group
+
+    def test_rejects_invalid_data_elements(self):
+        def expect_error(src_elements):
+            dst = _private_file_dataset([(0x00110010, "LO", "A")])
+            with pytest.raises(ValueError):
+                dst.update(
+                    _private_file_dataset(src_elements),
+                    preserve_private=True,
+                )
+
+        expect_error(
+            [(0x00110010, "LO", "A"), (0x00111001, "US", 1)]
+        )  # unsupported VR
+        bad_lo = _private_file_dataset([(0x00110010, "LO", "A")])
+        bad_lo.add(DataElement(0x00111001, "LO", b"bytes"))
+        with pytest.raises(ValueError, match="string"):
+            _private_file_dataset().update(bad_lo, preserve_private=True)
+        bad_ob = _private_file_dataset([(0x00110010, "LO", "A")])
+        bad_ob.add(DataElement(0x00111001, "OB", "text"))
+        with pytest.raises(ValueError, match="bytes"):
+            _private_file_dataset().update(bad_ob, preserve_private=True)
+        # data element whose block has no private creator
+        orphan = _private_file_dataset([(0x00111201, "SH", "x")])
+        with pytest.raises(ValueError, match="no private creator"):
+            _private_file_dataset().update(orphan, preserve_private=True)
+
+    def test_rejects_when_no_free_block(self):
+        full = _private_file_dataset(
+            [
+                (0x00110000 + element, "LO", f"C{element}")
+                for element in range(0x10, 0x100)
+            ]
+        )
+        src = _private_file_dataset(
+            [(0x00110010, "LO", "NEW"), (0x00111001, "SH", "v")]
+        )
+        with pytest.raises(ValueError, match="No free private block"):
+            full.update(src, preserve_private=True)
+        # all original creator tags are retained
+        assert all(
+            Tag(0x0011, element) in full for element in range(0x10, 0x100)
+        )
+
+    def test_failed_merge_leaves_target_unchanged(self):
+        dst = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111001, "SH", "kept")]
+        )
+        bad_src = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111001, "US", 1)]
+        )
+        with pytest.raises(ValueError):
+            dst.update(bad_src, preserve_private=True)
+        assert dst[0x00111001].VR == "SH"
+        assert dst[0x00111001].value == "kept"
+        assert set(dst._dict) == {Tag(0x00110010), Tag(0x00111001)}
+
+    def test_merges_raw_elements(self):
+        live = _private_file_dataset(
+            [
+                (0x00110010, "LO", "A"),
+                (0x00111002, "SH", "text"),
+                (0x00111003, "OB", b"blob"),
+            ]
+        )
+        buffer = io.BytesIO()
+        pydicom.dcmwrite(buffer, live)
+        buffer.seek(0)
+        src = dcmread(buffer)
+        dst = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111001, "SH", "kept")]
+        )
+        dst.update(src, preserve_private=True)
+        assert dst[0x00111002].value == "text"
+        assert dst[0x00111003].value == b"blob"
+        assert dst[0x00111001].value == "kept"
+
+    def test_sequential_merges_have_serial_interpretation(self):
+        dst = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111001, "SH", "a1")]
+        )
+        first = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111002, "SH", "a2")]
+        )
+        second = _private_file_dataset(
+            [(0x00110010, "LO", "B"), (0x00111001, "SH", "b1")]
+        )
+        dst.update(first, preserve_private=True)
+        dst.update(second, preserve_private=True)
+        assert dst[0x00111001].value == "a1"  # second source lacks the offset
+        assert dst[0x00111002].value == "a2"
+        assert dst[0x00110011].value == "B"
+        assert dst[0x00111101].value == "b1"
+
+    def test_concurrent_merge_completes_while_write_is_blocked(self):
+        class BlockingBuffer:
+            def __init__(self):
+                self.buffer = bytearray()
+                self.position = 0
+                self.first_write = threading.Event()
+                self.release = threading.Event()
+                self.writes = 0
+
+            def writable(self):
+                return True
+
+            def seekable(self):
+                return True
+
+            def seek(self, offset, whence=io.SEEK_SET):
+                if whence == io.SEEK_SET:
+                    self.position = offset
+                elif whence == io.SEEK_CUR:
+                    self.position += offset
+                else:
+                    self.position = len(self.buffer) + offset
+                return self.position
+
+            def tell(self):
+                return self.position
+
+            def write(self, data):
+                self.writes += 1
+                self.buffer.extend(data)
+                self.position += len(data)
+                if self.writes == 1:
+                    self.first_write.set()
+                    assert self.release.wait(timeout=10)
+                return len(data)
+
+        dst = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111001, "SH", "v1")]
+        )
+        src = _private_file_dataset(
+            [
+                (0x00110010, "LO", "A"),
+                (0x00111002, "SH", "v2"),
+                (0x00110011, "LO", "B"),
+                (0x00111103, "OB", b"v3"),
+            ]
+        )
+        blocking = BlockingBuffer()
+        writer_done = threading.Event()
+
+        def writer():
+            pydicom.dcmwrite(blocking, dst)
+            writer_done.set()
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        assert blocking.first_write.wait(timeout=10)
+        assert not writer_done.wait(timeout=0.3)
+
+        # the merge must complete even though the write is in progress
+        assert dst.update(src, preserve_private=True) is None
+        assert dst[0x00111002].value == "v2"
+
+        blocking.release.set()
+        assert writer_done.wait(timeout=10)
+        thread.join(timeout=10)
+
+        # the file in flight keeps the version selected when dcmwrite started
+        reread = dcmread(io.BytesIO(bytes(blocking.buffer)))
+        assert 0x00111002 not in reread
+        assert 0x00110011 not in reread
+        assert reread[0x00111001].value == "v1"
+
+        # a later write sees the merged version
+        later = io.BytesIO()
+        pydicom.dcmwrite(later, dst)
+        later.seek(0)
+        reread_later = dcmread(later)
+        assert reread_later[0x00111002].value == "v2"
+        assert reread_later[0x00110011].value == "B"
+
+    def test_merge_lock_survives_pickle_and_deepcopy(self):
+        ds = _private_file_dataset(
+            [(0x00110010, "LO", "A"), (0x00111001, "SH", "v")]
+        )
+        ds.private_block(0x0011, "A")  # populate the block cache
+
+        restored = pickle.loads(pickle.dumps(ds))
+        assert restored[0x00111001].value == "v"
+        assert restored.private_block(0x0011, "A")[0x01].value == "v"
+        # the restored object gets its own usable lock
+        restored._private_merge_lock.acquire()
+        restored._private_merge_lock.release()
+
+        copied = copy.deepcopy(ds)
+        assert copied[0x00111001].value == "v"
+        assert copied._private_merge_lock is not ds._private_merge_lock
 
 
 class TestDatasetSaveAs:
