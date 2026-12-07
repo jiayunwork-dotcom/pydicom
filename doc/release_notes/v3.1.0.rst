@@ -15,3 +15,12 @@ Features
   file paths with an uncompressed Implicit or Explicit VR Little Endian
   transfer syntax are supported; see the :ref:`stable deferred reading user
   guide <stable_deferred_reading>` for details.
+* Added :meth:`FileDataset.redact_pixels()
+  <pydicom.dataset.FileDataset.redact_pixels>` to clear whole pixel words and
+  the corresponding overlay bits inside rectangular regions, in place. Native
+  single-channel integer *Pixel Data* with *Bits Allocated* of 8, 16 or 32 in
+  implicit or explicit VR little endian is supported, along with separate
+  *Overlay Data* bitstreams located by *Overlay Origin* and *Image Frame
+  Origin*. Concurrent redaction on one dataset is serialised with
+  :func:`~pydicom.filewriter.dcmwrite`; see the
+  :ref:`redacting pixels user guide <redacting_pixels>` for details.

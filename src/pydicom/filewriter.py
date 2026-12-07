@@ -27,6 +27,7 @@ from pydicom.fileutil import (
 )
 from pydicom.misc import warn_and_log
 from pydicom.multival import MultiValue
+from pydicom.redaction import redaction_write_context
 from pydicom.tag import (
     Tag,
     BaseTag,
@@ -1322,151 +1323,158 @@ def dcmwrite(
             f"Invalid keyword argument(s) for dcmwrite(): {', '.join(keys)}"
         )
 
-    cls_name = dataset.__class__.__name__
+    # Serialise against concurrent redact_pixels() calls when the dataset has
+    #   been redacted, so the written bytes reflect a single serial point in
+    #   time; non-redacted datasets are unaffected
+    with redaction_write_context(dataset):
+        cls_name = dataset.__class__.__name__
 
-    # Check for disallowed tags
-    bad_tags = [x >> 16 for x in dataset._dict if x >> 16 in (0, 2)]
-    if bad_tags:
-        if 0 in bad_tags:
+        # Check for disallowed tags
+        bad_tags = [x >> 16 for x in dataset._dict if x >> 16 in (0, 2)]
+        if bad_tags:
+            if 0 in bad_tags:
+                raise ValueError(
+                    "Command Set elements (0000,eeee) are not allowed when "
+                    "using dcmwrite(), use write_dataset() instead"
+                )
+            else:
+                raise ValueError(
+                    "File Meta Information Group elements (0002,eeee) must be "
+                    "in a FileMetaDataset instance in the "
+                    f"'{cls_name}.file_meta' attribute"
+                )
+
+        # Resolve any stable deferred values before opening the destination,
+        #   so a failed deferred read (DeferredSourceError) cannot leave a
+        #   partially written file or alter an existing destination or buffer
+        if getattr(dataset, "_stable_deferred", False):
+            for t in list(dataset._dict):
+                if isinstance(dataset._dict[t], RawDataElement):
+                    # __getitem__ performs the stable deferred read and
+                    #   converts the raw element in place
+                    dataset[t]
+
+        if force_encoding and enforce_file_format:
             raise ValueError(
-                "Command Set elements (0000,eeee) are not allowed when using "
-                "dcmwrite(), use write_dataset() instead"
-            )
-        else:
-            raise ValueError(
-                "File Meta Information Group elements (0002,eeee) must be in a "
-                f"FileMetaDataset instance in the '{cls_name}.file_meta' attribute"
+                "'force_encoding' cannot be used with 'enforce_file_format'"
             )
 
-    # Resolve any stable deferred values before opening the destination, so a
-    #   failed deferred read (DeferredSourceError) cannot leave a partially
-    #   written file or alter an existing destination or buffer.
-    if getattr(dataset, "_stable_deferred", False):
-        for t in list(dataset._dict):
-            if isinstance(dataset._dict[t], RawDataElement):
-                # __getitem__ performs the stable deferred read and converts
-                #   the raw element in place
-                dataset[t]
+        # Avoid making changes to the original File Meta Information
+        file_meta = FileMetaDataset()
+        if hasattr(dataset, "file_meta"):
+            file_meta = deepcopy(dataset.file_meta)
 
-    if force_encoding and enforce_file_format:
-        raise ValueError("'force_encoding' cannot be used with 'enforce_file_format'")
+        tsyntax: UID | None = file_meta.get("TransferSyntaxUID", None)
 
-    # Avoid making changes to the original File Meta Information
-    file_meta = FileMetaDataset()
-    if hasattr(dataset, "file_meta"):
-        file_meta = deepcopy(dataset.file_meta)
-
-    tsyntax: UID | None = file_meta.get("TransferSyntaxUID", None)
-
-    # The dataset encoding method
-    encoding = _determine_encoding(
-        dataset,
-        tsyntax,
-        implicit_vr,
-        little_endian,
-        force_encoding,
-    )
-
-    if not force_encoding and encoding == (True, False):
-        raise ValueError(
-            "Implicit VR and big endian is not a valid encoding combination"
+        # The dataset encoding method
+        encoding = _determine_encoding(
+            dataset,
+            tsyntax,
+            implicit_vr,
+            little_endian,
+            force_encoding,
         )
 
-    preamble = getattr(dataset, "preamble", None)
-    if preamble and len(preamble) != 128:
-        raise ValueError(f"'{cls_name}.preamble' must be 128-bytes long")
+        if not force_encoding and encoding == (True, False):
+            raise ValueError(
+                "Implicit VR and big endian is not a valid encoding combination"
+            )
 
-    if enforce_file_format:
-        # A valid File Meta Information is required
-        if tsyntax is None:
-            if encoding == (True, True):
-                file_meta.TransferSyntaxUID = ImplicitVRLittleEndian
-            elif encoding == (False, False):
-                file_meta.TransferSyntaxUID = ExplicitVRBigEndian
+        preamble = getattr(dataset, "preamble", None)
+        if preamble and len(preamble) != 128:
+            raise ValueError(f"'{cls_name}.preamble' must be 128-bytes long")
 
-            tsyntax = file_meta.get("TransferSyntaxUID", None)
+        if enforce_file_format:
+            # A valid File Meta Information is required
+            if tsyntax is None:
+                if encoding == (True, True):
+                    file_meta.TransferSyntaxUID = ImplicitVRLittleEndian
+                elif encoding == (False, False):
+                    file_meta.TransferSyntaxUID = ExplicitVRBigEndian
 
-        # Ensure the file_meta Class and Instance UIDs are up to date
-        #   but don't overwrite if nothing is set in the dataset
-        meta_class = file_meta.get("MediaStorageSOPClassUID", None)
-        ds_class = dataset.get("SOPClassUID", None)
-        if meta_class is None or (ds_class and ds_class != meta_class):
-            file_meta.MediaStorageSOPClassUID = ds_class
+                tsyntax = file_meta.get("TransferSyntaxUID", None)
 
-        meta_instance = file_meta.get("MediaStorageSOPInstanceUID", None)
-        ds_instance = dataset.get("SOPInstanceUID", None)
-        if meta_instance is None or (ds_instance and ds_instance != meta_instance):
-            file_meta.MediaStorageSOPInstanceUID = ds_instance
+            # Ensure the file_meta Class and Instance UIDs are up to date
+            #   but don't overwrite if nothing is set in the dataset
+            meta_class = file_meta.get("MediaStorageSOPClassUID", None)
+            ds_class = dataset.get("SOPClassUID", None)
+            if meta_class is None or (ds_class and ds_class != meta_class):
+                file_meta.MediaStorageSOPClassUID = ds_class
 
-        # Will raise if the file meta isn't valid
-        validate_file_meta(file_meta, enforce_standard=True)
+            meta_instance = file_meta.get("MediaStorageSOPInstanceUID", None)
+            ds_instance = dataset.get("SOPInstanceUID", None)
+            if meta_instance is None or (ds_instance and ds_instance != meta_instance):
+                file_meta.MediaStorageSOPInstanceUID = ds_instance
 
-        # A preamble is required
-        if not preamble:
-            preamble = b"\x00" * 128
+            # Will raise if the file meta isn't valid
+            validate_file_meta(file_meta, enforce_standard=True)
 
-    if tsyntax and not tsyntax.is_private and tsyntax.is_transfer_syntax:
-        # PS3.5 Annex A.4 - the length of encapsulated pixel data is undefined
-        #   and native pixel data uses actual length
-        if "PixelData" in dataset:
-            dataset["PixelData"].is_undefined_length = tsyntax.is_compressed
+            # A preamble is required
+            if not preamble:
+                preamble = b"\x00" * 128
 
-    caller_owns_file = True
-    # Open file if not already a file object
-    filename = path_from_pathlike(filename)
-    if isinstance(filename, str):
-        # A path-like to be written to
-        file_mode = "xb" if not overwrite else "wb"
-        fp: DicomIO = DicomFile(filename, file_mode)
-        # caller provided a file name; we own the file handle
-        caller_owns_file = False
-    elif isinstance(filename, DicomIO):
-        # A wrapped writeable buffer, don't wrap it again
-        fp = filename
-    else:
-        # Anything else
-        try:
-            fp = DicomIO(filename)
-        except AttributeError as exc:
-            raise TypeError(
-                "dcmwrite: Expected a file path, file-like or writeable buffer, "
-                f"but got {type(filename).__name__}"
-            ) from exc
+        if tsyntax and not tsyntax.is_private and tsyntax.is_transfer_syntax:
+            # PS3.5 Annex A.4 - the length of encapsulated pixel data is undefined
+            #   and native pixel data uses actual length
+            if "PixelData" in dataset:
+                dataset["PixelData"].is_undefined_length = tsyntax.is_compressed
 
-    # Set the encoding of the buffer/file-like
-    fp.is_implicit_VR, fp.is_little_endian = encoding
-
-    try:
-        if preamble:
-            # Write the 'DICM' prefix if and only if we write the preamble
-            fp.write(preamble)
-            fp.write(b"DICM")
-
-        if file_meta:  # May be empty
-            write_file_meta_info(fp, file_meta, enforce_standard=enforce_file_format)
-
-        if tsyntax == DeflatedExplicitVRLittleEndian:
-            # See PS3.5 section A.5
-            # When writing, the entire dataset following the file meta data
-            #   is encoded normally, then "deflate" compression applied
-            buffer = DicomBytesIO()
-            buffer.is_implicit_VR, buffer.is_little_endian = encoding
-            write_dataset(buffer, dataset)
-
-            # Compress the encoded data and write to file
-            compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
-            deflated = bytearray(compressor.compress(buffer.getvalue()))
-            deflated += compressor.flush()
-            fp.write(deflated)
-            if len(deflated) % 2:
-                fp.write(b"\x00")
-
+        caller_owns_file = True
+        # Open file if not already a file object
+        filename = path_from_pathlike(filename)
+        if isinstance(filename, str):
+            # A path-like to be written to
+            file_mode = "xb" if not overwrite else "wb"
+            fp: DicomIO = DicomFile(filename, file_mode)
+            # caller provided a file name; we own the file handle
+            caller_owns_file = False
+        elif isinstance(filename, DicomIO):
+            # A wrapped writeable buffer, don't wrap it again
+            fp = filename
         else:
-            write_dataset(fp, dataset)
+            # Anything else
+            try:
+                fp = DicomIO(filename)
+            except AttributeError as exc:
+                raise TypeError(
+                    "dcmwrite: Expected a file path, file-like or writeable buffer, "
+                    f"but got {type(filename).__name__}"
+                ) from exc
 
-    finally:
-        if not caller_owns_file:
-            fp.close()
+        # Set the encoding of the buffer/file-like
+        fp.is_implicit_VR, fp.is_little_endian = encoding
+
+        try:
+            if preamble:
+                # Write the 'DICM' prefix if and only if we write the preamble
+                fp.write(preamble)
+                fp.write(b"DICM")
+
+            if file_meta:  # May be empty
+                write_file_meta_info(fp, file_meta, enforce_standard=enforce_file_format)
+
+            if tsyntax == DeflatedExplicitVRLittleEndian:
+                # See PS3.5 section A.5
+                # When writing, the entire dataset following the file meta data
+                #   is encoded normally, then "deflate" compression applied
+                buffer = DicomBytesIO()
+                buffer.is_implicit_VR, buffer.is_little_endian = encoding
+                write_dataset(buffer, dataset)
+
+                # Compress the encoded data and write to file
+                compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+                deflated = bytearray(compressor.compress(buffer.getvalue()))
+                deflated += compressor.flush()
+                fp.write(deflated)
+                if len(deflated) % 2:
+                    fp.write(b"\x00")
+
+            else:
+                write_dataset(fp, dataset)
+
+        finally:
+            if not caller_owns_file:
+                fp.close()
 
 
 # Map each VR to a function which can write it

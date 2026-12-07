@@ -20,6 +20,7 @@ import json
 import os
 import os.path
 import re
+import threading
 from bisect import bisect_left
 from collections.abc import (
     ValuesView,
@@ -27,6 +28,7 @@ from collections.abc import (
     Callable,
     MutableSequence,
     MutableMapping,
+    Sequence,
     Set,
 )
 from contextlib import nullcontext
@@ -71,6 +73,7 @@ from pydicom.pixels.utils import (
     get_image_pixel_ids,
     set_pixel_data,
 )
+from pydicom.redaction import redact_pixels as _redact_pixels
 from pydicom.tag import Tag, BaseTag, tag_in_exception, TagType, TAG_PIXREP
 from pydicom.uid import PYDICOM_IMPLEMENTATION_UID, UID
 from pydicom.valuerep import VR as VR_, AMBIGUOUS_VR
@@ -3400,6 +3403,10 @@ class FileDataset(Dataset):
         self.filename: PathType | None = None
         self.buffer: ReadableBuffer | None = None
 
+        # Re-entrant lock serialising concurrent redact_pixels() calls and
+        #   dcmwrite(); created lazily so non-redacted datasets pay no cost
+        self._redaction_lock: Any = None
+
         filename_or_obj = path_from_pathlike(filename_or_obj)
         if isinstance(filename_or_obj, str):
             # Path to the dataset file
@@ -3448,10 +3455,59 @@ class FileDataset(Dataset):
                         "copied object"
                     )
                     setattr(result, k, copy.deepcopy(None, memo))
+            elif k == "_redaction_lock":
+                # An RLock cannot be deep-copied; keep the lazy None state or
+                #   give the copy its own lock
+                result._redaction_lock = (
+                    None if v is None else threading.RLock()
+                )
             else:
                 setattr(result, k, copy.deepcopy(v, memo))
 
         return result
+
+    def redact_pixels(
+        self, regions: "Sequence[tuple[int, int, int, int, int]]"
+    ) -> None:
+        """Redact pixel data and overlay data within rectangular regions.
+
+        Whole pixel words inside every region are set to zero while the
+        bytes outside the regions are left untouched. For each overlay group
+        present in the dataset, the overlay bits that share an image frame
+        and coordinates with a region are cleared; overlay bits outside the
+        intersection with the image are preserved.
+
+        The modification is performed in place and only the (7FE0,0010)
+        *Pixel Data* and the (60xx,3000) *Overlay Data* elements are changed.
+
+        Parameters
+        ----------
+        regions : list[tuple[int, int, int, int, int]]
+            A non-empty list of ``(frame, top, left, bottom, right)``
+            tuples. All five values are zero-based integers (booleans are not
+            accepted). Each rectangle must be non-empty and lie completely
+            within its frame; the top and left edges are included while the
+            bottom and right edges are excluded. Overlapping rectangles are
+            treated as their union.
+
+        Raises
+        ------
+        ValueError
+            If a region is invalid, the pixel format is unsupported (only
+            native single-channel integer pixel data with *Bits Allocated*
+            of 8, 16 or 32 in implicit or explicit VR little endian is
+            supported), the pixel or overlay data lengths do not match their
+            declared lengths, an overlay location field is invalid or a
+            required overlay element is missing, an overlay frame is outside
+            the image, or the overlay bits are embedded in *Pixel Data*.
+            On failure the dataset is left unchanged.
+
+        See Also
+        --------
+        :doc:`/guides/user/redacting_pixels`
+            Usage examples and the redaction semantics.
+        """
+        _redact_pixels(self, regions)
 
 
 def validate_file_meta(
